@@ -1,0 +1,214 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  password      String
+  firstName     String?
+  lastName      String?
+  role          UserRole  @default(MEMBER)
+  isOwner       Boolean   @default(false)
+  settings      Json?     @default("{}")
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastLoginAt   DateTime?
+
+  workflows     Workflow[]
+  credentials   Credential[]
+  executions    Execution[]
+  apiKeys       ApiKey[]
+  sessions      Session[]
+
+  @@map("users")
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  MEMBER
+  GUEST
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshToken String   @unique
+  expiresAt    DateTime
+  userAgent    String?
+  ipAddress    String?
+
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model ApiKey {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label      String
+  keyHash    String    @unique
+  lastUsedAt DateTime?
+
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+  @@map("api_keys")
+}
+
+model Workflow {
+  id          String           @id @default(cuid())
+  name        String
+  description String?
+  active      Boolean          @default(false)
+  nodes       Json             @default("[]")
+  connections Json             @default("[]")
+  settings    Json             @default("{}")
+  tags        String[]         @default([])
+
+  userId      String
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  executions  Execution[]
+  webhooks    Webhook[]
+  schedules   Schedule[]
+
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@index([userId])
+  @@index([active])
+  @@map("workflows")
+}
+
+model Execution {
+  id           String          @id @default(cuid())
+  workflowId   String
+  workflow     Workflow        @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  status       ExecutionStatus @default(NEW)
+  mode         ExecutionMode   @default(MANUAL)
+  data         Json            @default("{}")
+  error        Json?
+
+  startedAt    DateTime        @default(now())
+  finishedAt   DateTime?
+
+  retryOf      String?
+  retrySuccessId String?
+
+  @@index([workflowId])
+  @@index([userId])
+  @@index([status])
+  @@index([startedAt])
+  @@map("executions")
+}
+
+enum ExecutionStatus {
+  NEW
+  RUNNING
+  SUCCESS
+  ERROR
+  CANCELED
+  WAITING
+}
+
+enum ExecutionMode {
+  MANUAL
+  TRIGGER
+  WEBHOOK
+  SCHEDULE
+  RETRY
+  CLI
+  INTEGRATED
+}
+
+model Credential {
+  id         String   @id @default(cuid())
+  name       String
+  type       String
+  data       String   // Encrypted JSON
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sharedWith String[] @default([])
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([userId])
+  @@index([type])
+  @@map("credentials")
+}
+
+model Webhook {
+  id           String   @id @default(cuid())
+  workflowId   String
+  workflow     Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  nodeId       String
+  path         String   @unique
+  httpMethod   String
+  isActive     Boolean  @default(true)
+
+  createdAt    DateTime @default(now())
+
+  @@index([workflowId])
+  @@index([path])
+  @@map("webhooks")
+}
+
+model Schedule {
+  id           String   @id @default(cuid())
+  workflowId   String
+  workflow     Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  nodeId       String
+  cronExpr     String
+  timezone     String   @default("UTC")
+  isActive     Boolean  @default(true)
+  lastRun      DateTime?
+  nextRun      DateTime?
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([workflowId])
+  @@index([isActive])
+  @@map("schedules")
+}
+
+model WorkflowTemplate {
+  id          String   @id @default(cuid())
+  name        String
+  description String
+  category    String
+  workflow    Json
+  popularity  Int      @default(0)
+  createdBy   String
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([category])
+  @@map("workflow_templates")
+}
+
+model SystemSettings {
+  id         String   @id @default(cuid())
+  key        String   @unique
+  value      Json
+
+  updatedAt  DateTime @updatedAt
+
+  @@map("system_settings")
+}

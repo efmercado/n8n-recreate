@@ -1,0 +1,38 @@
+{
+  "name": "flowforge",
+  "version": "1.0.0",
+  "description": "Modern workflow automation platform - Build, automate, and scale your workflows",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:backend": "npm run dev -w @flowforge/backend",
+    "dev:frontend": "npm run dev -w @flowforge/frontend",
+    "build": "npm run build -w @flowforge/shared && npm run build -w @flowforge/core && npm run build -w @flowforge/backend && npm run build -w @flowforge/frontend",
+    "build:backend": "npm run build -w @flowforge/backend",
+    "build:frontend": "npm run build -w @flowforge/frontend",
+    "start": "npm run start -w @flowforge/backend",
+    "db:migrate": "npm run db:migrate -w @flowforge/backend",
+    "db:generate": "npm run db:generate -w @flowforge/backend",
+    "db:seed": "npm run db:seed -w @flowforge/backend",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "eslint packages/*/src --ext .ts,.tsx",
+    "clean": "rimraf packages/*/dist packages/*/.turbo"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "@typescript-eslint/eslint-plugin": "^6.13.0",
+    "@typescript-eslint/parser": "^6.13.0",
+    "concurrently": "^8.2.2",
+    "eslint": "^8.54.0",
+    "rimraf": "^5.0.5",
+    "typescript": "^5.3.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "author": "FlowForge Team",
+  "license": "MIT"
+}
