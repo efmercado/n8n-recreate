@@ -1,0 +1,188 @@
+name: Claude credit policy
+'on':
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  credits:
+    name: Claude credit guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check added text, new commit messages and PR metadata
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import collections
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.request
+
+          # Exact pre-rollout commit IDs. A new commit with the same text has a different ID.
+          previous = set()
+          for key, value in os.environ.items():
+              if key.startswith("GUARD_PRIOR_"):
+                  previous.update(value.split())
+          old_text = collections.Counter(os.environ.get("GUARD_TEXT", "").split())
+
+          # Distinguish model names from people whose given name happens to be Claude.
+          MODEL = (
+              rb"(?:\[)?claude(?:[ \t-]+(?:code|ai|opus|sonnet|haiku|assistant|on [0-9]|[0-9]+(?:\.[0-9]+)*)(?![a-z0-9])"
+              rb"|(?=[ \t]*(?:$|[\x22'\]\[.,;:!*_`|)]|\(|-->|<[^>\r\n]*@anthropic\.com>|</|\\[nr])))"
+          )
+          LABEL = (
+              rb"(?<![a-z0-9])(?:co[ -]?author(?:ed)?(?:[ -]by)?|author(?:ed[ -]by)?|"
+              rb"(?:generated|written|created|developed|implemented|prepared|drafted|built|coded)[ \t]+(?:by|with))"
+              rb"(?:[\t :*_`=\x22']|&(?:quot|nbsp);)+"
+          )
+          CREDIT = re.compile(
+              LABEL + MODEL +
+              rb"|co[ -]?authored[ -]by[ \t]*:[^\n<>]{0,100}<noreply@anthropic\.com>"
+              rb"|\|[ \t*_]*claude(?:[ \t]+(?:code|ai|(?:opus|sonnet|haiku)(?:[ \t]+[0-9.]+)?))?"
+              rb"[ \t]*\((?:with\b|ai assistant)[^|\n]*\)[ \t*_]*\|"
+              rb"|\|[ \t]*(?:v?\d+\.\d+(?:\.\d+)?|\d{4}-\d{2}-\d{2})[ \t]*\|"
+              rb"[ \t*_]*claude[ \t]+(?:code|ai|(?:opus|sonnet|haiku)(?:[ \t]+[0-9.]+)?)[ \t*_]*\|",
+              re.I,
+          )
+
+          def credits(line):
+              if not re.search(rb"claude|anthropic\.com", line, re.I):
+                  return []
+              return [b" ".join(hit.group().lower().split()) for hit in CREDIT.finditer(line.rstrip(b"\r\n"))]
+
+          def metadata(pr):
+              items = collections.Counter()
+              for field in ("title", "body"):
+                  for line in (pr.get(field) or "").splitlines():
+                      for credit in credits(line.encode()):
+                          digest = hashlib.sha256(line.strip().encode()).hexdigest()
+                          items[f"{pr['number']}/{field}/{digest}"] += 1
+              return sum((items - old_text).values())
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def revision(value):
+              if not re.fullmatch(r"[a-f0-9]{40}", value):
+                  raise ValueError("Invalid revision")
+              return value
+
+          def messages(base, head):
+              data = git("log", "--no-show-signature", "--format=%H%x00%B%x00", base+".."+head).split(b"\0")
+              new = old = 0
+              for offset in range(0, len(data)-1, 2):
+                  commit = revision(data[offset].strip().decode())
+                  if any(credits(line) for line in data[offset+1].splitlines()):
+                      if commit in previous:
+                          old += 1
+                      else:
+                          print("Attribution in commit", commit[:12])
+                          new += 1
+              return new, old
+
+          def files(base, result):
+              # Compare additions to removals in the same file, never across unrelated files.
+              # Ignore unchanged bylines, ordinary mentions, clean removals and pure renames.
+              found = 0
+              delta = collections.Counter()
+              in_hunk = False
+              cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                     "--find-renames", "--unified=0", "--ignore-submodules=all",
+                     "--diff-filter=ACMRT", base, result, "--"]
+              with subprocess.Popen(cmd, stdout=subprocess.PIPE) as diff:
+                  for line in diff.stdout:
+                      if line.startswith(b"diff --git "):
+                          found += sum((+delta).values())
+                          in_hunk = False
+                          delta.clear()
+                      elif line.startswith(b"@@ "):
+                          in_hunk = True
+                      elif in_hunk and line.startswith((b"+", b"-")):
+                          for token in credits(line[1:]):
+                              delta[token] += 1 if line.startswith(b"+") else -1
+                  if diff.wait():
+                      raise RuntimeError("Unable to read the full change set")
+              return found + sum((+delta).values())
+
+          def check(pr, base, head, merge=None):
+              if merge:
+                  parents = git("show", "-s", "--format=%P", merge).decode().strip().split()
+                  if len(parents) != 2 or parents[1] != head:
+                      raise RuntimeError("Unexpected merge parents")
+                  base = revision(parents[0])
+                  prior, result = base, merge
+              else:
+                  prior = git("merge-base", base, head).decode().strip()
+                  result = head
+              extra, historic = messages(base, head)
+              added = files(prior, result)
+              text = metadata(pr)
+              label = "PR #" + str(pr["number"]) if pr else "Merge group"
+              print(f"{label} | new file credits {added} | new commit credits {extra} | new PR credits {text} | historic commits ignored {historic}", flush=True)
+              return added + extra + text
+
+          def run():
+              event = os.environ["GITHUB_EVENT_NAME"]
+              repo = os.environ["GITHUB_REPOSITORY"]
+              with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+                  payload = json.load(f)
+              tasks = []
+              if event == "pull_request":
+                  pr = payload["pull_request"]
+                  tasks.append((pr, pr["base"]["sha"], pr["head"]["sha"], os.environ["GITHUB_SHA"]))
+              elif event == "merge_group":
+                  group = payload["merge_group"]
+                  tasks.append(({}, group["base_sha"], group["head_sha"], None))
+              elif event == "workflow_dispatch":
+                  if os.environ["GITHUB_REF"] != "refs/heads/" + payload["repository"]["default_branch"]:
+                      raise RuntimeError("Run the manual audit from the default branch")
+                  page = 1
+                  while True:
+                      url = f"https://api.github.com/repos/{repo}/pulls?state=open&per_page=100&page={page}"
+                      req = urllib.request.Request(url, headers={"Authorization": "Bearer "+os.environ["GH_TOKEN"]})
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          prs = json.load(resp)
+                      tasks.extend((p, p["base"]["sha"], p["head"]["sha"], None) for p in prs)
+                      if len(prs) < 100:
+                          break
+                      page += 1
+              else:
+                  raise ValueError("Unsupported event")
+
+              # Never check out files, load project code, or interpolate PR text into a shell.
+              failed = 0
+              with tempfile.TemporaryDirectory() as temp:
+                  os.chdir(temp)
+                  git("init", "--bare", "--quiet")
+                  git("remote", "add", "origin", f"https://github.com/{repo}.git")
+                  git("config", "remote.origin.promisor", "true")
+                  git("config", "remote.origin.partialclonefilter", "blob:none")
+                  import base64
+                  auth = base64.b64encode(("x-access-token:"+os.environ.pop("GH_TOKEN")).encode()).decode()
+                  os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                                    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic "+auth, GIT_TERMINAL_PROMPT="0")
+                  refs = {revision(os.environ["GITHUB_SHA"])}
+                  for _, base, head, merge in tasks:
+                      refs.update(revision(t) for t in (base, head, merge) if t is not None)
+                  git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "origin", *sorted(refs))
+                  for pr, base, head, merge in tasks:
+                      failed += check(pr, base, head, merge)
+                  print("Checked", len(tasks), "change sets.")
+              if failed:
+                  sys.exit("New Claude attribution found. Remove the new credit and retry. Preserve existing history.")
+
+          if __name__ == "__main__":
+              run()
